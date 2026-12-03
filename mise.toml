@@ -1,5 +1,5 @@
 [tools]
-node = "26.13.1"
+node = "26.14.0"
 rust = {
   version = "1.99.0",
   profile = "default",
