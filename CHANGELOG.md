@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.60](https://github.com/teh-hippo/teamdeck/compare/v0.6.59...v0.6.60) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate windows to 0.101 ([#369](https://github.com/teh-hippo/teamdeck/issues/369)) ([34569c1](https://github.com/teh-hippo/teamdeck/commit/34569c160e8a729922c9ebdc7b08227823fb9b03))
+
 ## [0.6.59](https://github.com/teh-hippo/teamdeck/compare/v0.6.58...v0.6.59) (2026-11-30)
 
 
