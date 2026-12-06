@@ -32,7 +32,7 @@
 		"prepare": "node tools/install-hooks.mjs"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.6.9",
+		"@biomejs/biome": "2.6.10",
 		"@elgato/cli": "1.10.6",
 		"@rollup/plugin-commonjs": "29.0.3",
 		"@rollup/plugin-json": "6.1.0",
