@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.61](https://github.com/teh-hippo/teamdeck/compare/v0.6.60...v0.6.61) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate serde_json to v1.0.157 [security] ([#376](https://github.com/teh-hippo/teamdeck/issues/376)) ([54de281](https://github.com/teh-hippo/teamdeck/commit/54de281b79be3374121419d2bad7cae061ea27de))
+
 ## [0.6.60](https://github.com/teh-hippo/teamdeck/compare/v0.6.59...v0.6.60) (2026-12-04)
 
 
