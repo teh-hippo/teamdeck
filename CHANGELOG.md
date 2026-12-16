@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.62](https://github.com/teh-hippo/teamdeck/compare/v0.6.61...v0.6.62) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate uiautomation to 0.26 ([#396](https://github.com/teh-hippo/teamdeck/issues/396)) ([d6a86dd](https://github.com/teh-hippo/teamdeck/commit/d6a86ddf536c8006193759f480b0948ee1be7f8c))
+
 ## [0.6.61](https://github.com/teh-hippo/teamdeck/compare/v0.6.60...v0.6.61) (2026-12-08)
 
 
