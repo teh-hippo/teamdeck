@@ -331,6 +331,27 @@ test("schema mismatch replaces the helper instead of accepting stale data", asyn
 	assert.ok(logger.warns.some((message) => message.includes("schema mismatch")));
 });
 
+test("independent toggles complete out of order without accepting mismatched or duplicate results", async () => {
+	const { client, procs, logger } = makeClient();
+	client.start();
+	const proc = procs[0];
+	proc.line(validSnapshot());
+	await flush();
+	const hand = client.toggleHand();
+	const mute = client.toggleMute();
+	proc.line(result(1, "set-mute", { target: true, observed: true }));
+	proc.line(result(1, "set-hand", { target: false, observed: false }));
+	proc.line(result(2, "set-mute", { target: true, observed: true }));
+	assert.equal(await mute, true);
+	assert.equal(client.snapshot.state.isHandRaised, false);
+	assert.equal(logger.warns.filter((line) => line.includes("mismatched")).length, 2);
+	proc.line(result(2, "set-mute", { target: false, observed: false }));
+	proc.line(result(1, "set-hand", { target: true, observed: true }));
+	assert.equal(await hand, true);
+	assert.equal(client.snapshot.state.isMuted, true);
+	assert.equal(client.snapshot.state.isHandRaised, true);
+});
+
 test("a live process with no heartbeats is replaced", () => {
 	mock.timers.enable({ apis: ["setTimeout"] });
 	const { client, procs, logger } = makeClient();

@@ -7,7 +7,8 @@ use crate::meeting::{
 use crate::serve::Msg;
 use crate::snapshot::{now_ms, SCHEMA};
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use uiautomation::UIAutomation;
 
@@ -15,6 +16,7 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(2);
 const READY_TIMEOUT: Duration = Duration::from_millis(300);
 const CONFIRM_POLL: Duration = Duration::from_millis(25);
 const HAND_RETRY_AFTER: Duration = Duration::from_millis(600);
+pub(crate) const QUEUE_CAPACITY: usize = 8;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +32,7 @@ pub(crate) struct Work {
     queued_at: Instant,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToggleKind {
     Mute,
     Camera,
@@ -198,14 +200,22 @@ fn result_line(command: &WireCommand, outcome: &Outcome, queue_ms: u128, total_m
     })
 }
 
-fn execute_set(
+mod confirmation;
+use confirmation::Confirmation;
+pub(crate) use confirmation::Observation;
+
+enum Invocation {
+    Waiting(Confirmation),
+    Complete(Outcome),
+}
+
+fn begin_set(
     automation: &UIAutomation,
     cache: &mut MeetingCache,
     kind: ToggleKind,
     target: bool,
-) -> Outcome {
+) -> Invocation {
     let aid = kind.control_id();
-    let confirm_timeout = kind.confirm_timeout();
     let ready_started = Instant::now();
     let mut failure = "control-missing";
     let (element, initial, current) = loop {
@@ -224,12 +234,12 @@ fn execute_set(
             cache.drop_elem(aid);
         }
         if ready_started.elapsed() >= READY_TIMEOUT {
-            return Outcome::failed(failure);
+            return Invocation::Complete(Outcome::failed(failure));
         }
         std::thread::sleep(CONFIRM_POLL);
     };
     if current == target {
-        return Outcome {
+        return Invocation::Complete(Outcome {
             ok: true,
             observed: Some(current),
             state_source: Some(initial.source),
@@ -237,66 +247,27 @@ fn execute_set(
             action_ms: 0,
             confirm_ms: 0,
             retries: 0,
-        };
+        });
     }
 
     let action_started = Instant::now();
     if !actuate(&element) {
         cache.drop_elem(aid);
-        return Outcome {
+        return Invocation::Complete(Outcome {
             observed: Some(current),
             state_source: Some(initial.source),
             action_ms: action_started.elapsed().as_millis(),
             ..Outcome::failed("actuation-failed")
-        };
+        });
     }
-    let mut action_ms = action_started.elapsed().as_millis();
     cache.drop_elem(aid);
-    let confirm_started = Instant::now();
-    let mut observed = Some(current);
-    let mut source = Some(initial.source);
-    let mut retries = 0;
-    while confirm_started.elapsed() < confirm_timeout {
-        std::thread::sleep(CONFIRM_POLL);
-        let Some(element) = locate_control(automation, cache, aid) else {
-            continue;
-        };
-        let signal = kind.signal(&element);
-        observed = signal.value;
-        source = Some(signal.source);
-        if observed == Some(target) {
-            return Outcome {
-                ok: true,
-                observed,
-                state_source: source,
-                reason: None,
-                action_ms,
-                confirm_ms: confirm_started.elapsed().as_millis(),
-                retries,
-            };
-        }
-        if kind == ToggleKind::Hand
-            && retries < 2
-            && confirm_started.elapsed() >= HAND_RETRY_AFTER * (u32::from(retries) + 1)
-            && observed == Some(current)
-            && source.as_deref() == Some("uia-full-description")
-        {
-            let retry_started = Instant::now();
-            let _ = actuate(&element);
-            retries += 1;
-            action_ms += retry_started.elapsed().as_millis();
-        }
-        cache.drop_elem(aid);
-    }
-    Outcome {
-        ok: false,
-        observed,
-        state_source: source,
-        reason: Some("confirmation-timeout"),
-        action_ms,
-        confirm_ms: confirm_started.elapsed().as_millis(),
-        retries,
-    }
+    Invocation::Waiting(Confirmation::new(
+        kind,
+        target,
+        cache.hwnd,
+        action_started,
+        initial.source,
+    ))
 }
 
 fn execute_leave(automation: &UIAutomation, cache: &mut MeetingCache) -> Outcome {
@@ -356,62 +327,164 @@ fn execute_reaction(automation: &UIAutomation, cache: &mut MeetingCache, aid: &s
     }
 }
 
-fn execute(automation: &UIAutomation, cache: &mut MeetingCache, command: &WireCommand) -> Outcome {
-    match route(command) {
-        Action::Set(kind, target) => execute_set(automation, cache, kind, target),
-        Action::Leave => execute_leave(automation, cache),
-        Action::React(aid) => execute_reaction(automation, cache, aid),
-        Action::Noop => Outcome::failed("invalid-command"),
+pub(crate) enum Input {
+    Command(Work),
+    Observed(Observation),
+    Meeting(Option<isize>),
+}
+
+impl Work {
+    fn finish(self, tx: &Sender<Msg>, queue_ms: u128, outcome: Outcome) {
+        let line = result_line(
+            &self.command,
+            &outcome,
+            queue_ms,
+            self.queued_at.elapsed().as_millis(),
+        );
+        let _ = tx.send(Msg::Result(line));
     }
 }
 
-pub(crate) fn enqueue_command(line: &str, tx: &SyncSender<Work>) -> Option<String> {
+pub(crate) fn enqueue_command(line: &str, tx: &SyncSender<Input>) -> Option<String> {
     let command = serde_json::from_str::<WireCommand>(line.trim()).ok()?;
     let work = Work {
         command,
         queued_at: Instant::now(),
     };
-    match tx.try_send(work) {
+    match tx.try_send(Input::Command(work)) {
         Ok(()) => None,
-        Err(TrySendError::Full(work)) => {
+        Err(TrySendError::Full(Input::Command(work))) => {
             let outcome = Outcome::failed("queue-full");
             Some(result_line(&work.command, &outcome, 0, 0))
         }
-        Err(TrySendError::Disconnected(work)) => {
+        Err(TrySendError::Disconnected(Input::Command(work))) => {
             let outcome = Outcome::failed("worker-unavailable");
             Some(result_line(&work.command, &outcome, 0, 0))
+        }
+        Err(_) => unreachable!("only commands are submitted here"),
+    }
+}
+
+struct Pending {
+    work: Work,
+    queue_ms: u128,
+    confirmation: Confirmation,
+}
+
+fn next_work(queued: &mut VecDeque<Work>, pending: &[Pending]) -> Option<Work> {
+    if pending.is_empty() {
+        return queued.pop_front();
+    }
+    // Independent toggles may pass a blocked toggle, but never a flyout or leave.
+    let index = queued.iter().map(|w| route(&w.command))
+        .take_while(|action| matches!(action, Action::Set(..)))
+        .position(|action| matches!(action, Action::Set(kind, _) if pending.iter().all(|p| p.confirmation.kind != kind)))?;
+    queued.remove(index)
+}
+
+pub(crate) fn action_worker_loop(rx: Receiver<Input>, tx: Sender<Msg>) {
+    let Ok(automation) = UIAutomation::new() else {
+        eprintln!("teamdeck-helper: action worker UIA initialisation failed");
+        return;
+    };
+    let mut cache = MeetingCache::new();
+    let mut queued = VecDeque::<Work>::new();
+    let mut pending = Vec::<Pending>::new();
+    let mut buffered = VecDeque::new();
+    loop {
+        let next = pending
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.confirmation.remaining()))
+            .min_by_key(|(_, d)| *d);
+        if let Some((i, Duration::ZERO)) = next {
+            // Process callbacks already queued during a blocking UIA call before retrying.
+            if take_confirmation(&rx, &mut buffered, &pending[i].confirmation) {
+                let p = pending.swap_remove(i);
+                p.work.finish(&tx, p.queue_ms, p.confirmation.confirmed());
+                continue;
+            }
+            if let Some(outcome) = pending[i].confirmation.reconcile(&automation, &mut cache) {
+                let p = pending.swap_remove(i);
+                p.work.finish(&tx, p.queue_ms, outcome);
+            }
+            continue;
+        }
+        if let Some(work) = next_work(&mut queued, &pending) {
+            let queue_ms = work.queued_at.elapsed().as_millis();
+            if tx
+                .send(Msg::Started(started_line(&work.command, queue_ms)))
+                .is_err()
+            {
+                break;
+            }
+            let outcome = match route(&work.command) {
+                Action::Set(kind, target) => match begin_set(&automation, &mut cache, kind, target)
+                {
+                    Invocation::Waiting(confirmation) => {
+                        pending.push(Pending {
+                            work,
+                            queue_ms,
+                            confirmation,
+                        });
+                        continue;
+                    }
+                    Invocation::Complete(outcome) => outcome,
+                },
+                Action::Leave => execute_leave(&automation, &mut cache),
+                Action::React(aid) => execute_reaction(&automation, &mut cache, aid),
+                Action::Noop => Outcome::failed("invalid-command"),
+            };
+            work.finish(&tx, queue_ms, outcome);
+            continue;
+        }
+        let input = match (buffered.pop_front(), next) {
+            (Some(input), _) => Ok(input),
+            (None, Some((_, wait))) => rx.recv_timeout(wait),
+            (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match input {
+            Ok(Input::Meeting(window)) => {
+                cache.rebind(window);
+                cache.clear_controls();
+                if window.is_some() && pending.is_empty() && queued.is_empty() {
+                    cache.prepare(&automation);
+                }
+            }
+            Ok(Input::Command(work)) if queued.len() >= QUEUE_CAPACITY => {
+                work.finish(&tx, 0, Outcome::failed("queue-full"))
+            }
+
+            Ok(Input::Command(work)) => queued.push_back(work),
+            Ok(Input::Observed(event)) => {
+                if let Some(i) = pending.iter().position(|p| p.confirmation.accepts(&event)) {
+                    let p = pending.swap_remove(i);
+                    p.work.finish(&tx, p.queue_ms, p.confirmation.confirmed());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-pub(crate) fn action_worker_loop(rx: Receiver<Work>, tx: Sender<Msg>) {
-    let automation = UIAutomation::new().ok();
-    let mut cache = MeetingCache::new();
-    while let Ok(work) = rx.recv() {
-        let queue_ms = work.queued_at.elapsed().as_millis();
-        if tx
-            .send(Msg::Started(started_line(&work.command, queue_ms)))
-            .is_err()
-        {
-            break;
-        }
-        let outcome = match &automation {
-            Some(automation) => execute(automation, &mut cache, &work.command),
-            None => Outcome::failed("uia-initialisation-failed"),
-        };
-        let total_ms = work.queued_at.elapsed().as_millis();
-        if tx
-            .send(Msg::Result(result_line(
-                &work.command,
-                &outcome,
-                queue_ms,
-                total_ms,
-            )))
-            .is_err()
-        {
-            break;
-        }
-    }
+fn take_confirmation(
+    rx: &Receiver<Input>,
+    buffered: &mut VecDeque<Input>,
+    confirmation: &Confirmation,
+) -> bool {
+    buffered.extend(
+        rx.try_iter()
+            .take(QUEUE_CAPACITY.saturating_sub(buffered.len())),
+    );
+    let Some(index) = buffered
+        .iter()
+        .position(|input| matches!(input, Input::Observed(event) if confirmation.accepts(event)))
+    else {
+        return false;
+    };
+    buffered.remove(index);
+    true
 }
 
 /// Detects the presence opt-in command `{"cmd":"set-log-reading","arg":"on|off"}`.
@@ -437,6 +510,71 @@ mod tests {
             cmd: cmd.into(),
             target,
             arg: arg.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn queued_confirmation_wins_before_retry_without_losing_other_work() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
+        let invoked = Instant::now();
+        let confirmation = Confirmation::new(
+            ToggleKind::Hand,
+            true,
+            Some(7),
+            invoked,
+            "uia-full-description".into(),
+        );
+        let mut buffered = VecDeque::new();
+        tx.send(Input::Command(Work {
+            command: command("set-mute", Some(true), None),
+            queued_at: invoked,
+        }))
+        .unwrap();
+        let event = Observation::parse(
+            7,
+            invoked,
+            "raisehands-button",
+            uiautomation::types::UIProperty::FullDescription,
+            "Lower your hand",
+        )
+        .unwrap();
+        tx.send(Input::Observed(event)).unwrap();
+        assert!(take_confirmation(&rx, &mut buffered, &confirmation));
+        assert!(!take_confirmation(&rx, &mut buffered, &confirmation));
+        assert!(matches!(buffered.pop_front(), Some(Input::Command(_))));
+    }
+
+    #[test]
+    fn pending_hand_allows_mute_but_blocks_hand_and_exclusive_commands() {
+        let work = |cmd, target| Work {
+            command: command(cmd, target, Some("like")),
+            queued_at: Instant::now(),
+        };
+        let pending = [Pending {
+            work: work("set-hand", Some(true)),
+            queue_ms: 0,
+            confirmation: Confirmation::new(
+                ToggleKind::Hand,
+                true,
+                Some(7),
+                Instant::now(),
+                "uia-full-description".into(),
+            ),
+        }];
+        for barrier in ["react", "leave"] {
+            let mut queue = VecDeque::from([
+                work("set-hand", Some(false)),
+                work("set-mute", Some(true)),
+                work(barrier, None),
+                work("set-camera", Some(false)),
+            ]);
+            assert_eq!(
+                next_work(&mut queue, &pending).unwrap().command.cmd,
+                "set-mute"
+            );
+            assert!(next_work(&mut queue, &pending).is_none());
+            assert_eq!(next_work(&mut queue, &[]).unwrap().command.cmd, "set-hand");
+            assert_eq!(next_work(&mut queue, &[]).unwrap().command.cmd, barrier);
         }
     }
 

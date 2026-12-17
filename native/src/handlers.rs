@@ -113,16 +113,22 @@ fn register_name_handler(
 ) -> Option<NameReg> {
     let window = automation.element_from_handle(Handle::from(hwnd)).ok()?;
     let req = automation.create_cache_request().ok()?;
-    // Only AutomationId is read in the handler; the new Name value is unused, so don't prefetch it.
     req.add_property(UIProperty::AutomationId).ok()?;
-    let handler: UIPropertyChangedEventHandler = (Box::new(move |e: &UIElement, _p, _v| {
-        if let Ok(aid) = e.get_cached_automation_id() {
-            if aid == "microphone-button" || aid == "video-button" || aid == "raisehands-button" {
-                let _ = tx.send(Msg::Ping);
+    let handler: UIPropertyChangedEventHandler = (Box::new(
+        move |e: &UIElement, property, value: uiautomation::variants::Variant| {
+            let at = std::time::Instant::now();
+            if let Ok(aid) = e.get_cached_automation_id() {
+                if aid == "microphone-button" || aid == "video-button" || aid == "raisehands-button"
+                {
+                    let observation = value.get_string().ok().and_then(|text| {
+                        crate::command::Observation::parse(hwnd, at, &aid, property, &text)
+                    });
+                    let _ = tx.send(observation.map_or(Msg::Ping, Msg::Observed));
+                }
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
         as Box<CustomPropertyChangedEventHandlerFn>)
         .into();
     automation

@@ -49,7 +49,7 @@ pub(crate) const HAND_LABELS: &[StateLabel] = &[
 ];
 
 /// First label whose needle is in `name` (case-insensitive); None if none match.
-fn match_label(name: &str, labels: &[StateLabel]) -> Option<bool> {
+pub(crate) fn match_label(name: &str, labels: &[StateLabel]) -> Option<bool> {
     let n = name.to_lowercase();
     labels
         .iter()

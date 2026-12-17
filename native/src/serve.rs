@@ -1,5 +1,5 @@
 use crate::command::{action_worker_loop, enqueue_command, parse_log_reading_cmd};
-use crate::handlers::{reconcile_name_handler, reconcile_window_handlers, NameReg};
+use crate::handlers::{reconcile_name_handler, reconcile_window_handlers};
 use crate::labels::{
     control_signal, is_actuable, teams_webcam_in_use, CAMERA_LABELS, HAND_LABELS, MUTE_LABELS,
 };
@@ -106,6 +106,8 @@ pub(crate) fn build_snapshot(
 pub(crate) enum Msg {
     Cmd(String),
     Ping,
+    Observed(crate::command::Observation),
+    Snapshot(String, bool, Option<isize>),
     Started(String),
     Result(String),
     Presence(Presence),
@@ -136,48 +138,82 @@ pub(crate) fn start_heartbeat_writer() {
     });
 }
 
-/// Emits one snapshot line and reconciles the state-change handler.
-fn emit_snapshot(
+fn snapshot_loop(
     automation: &UIAutomation,
-    cache: &mut MeetingCache,
-    name_reg: &mut Option<NameReg>,
-    retired_name_regs: &mut Vec<NameReg>,
-    tx: &Sender<Msg>,
-    presence: &PresenceState,
-    refresh: Option<String>,
-) -> Option<bool> {
-    let snap = build_snapshot(automation, cache, presence);
-    let in_meeting = snap.in_meeting;
-    reconcile_name_handler(
-        automation,
-        name_reg,
-        retired_name_regs,
-        cache.hwnd,
-        in_meeting,
-        tx,
-    );
-    let ok = match serde_json::to_value(&snap) {
-        Ok(mut value) => {
-            value["type"] = serde_json::json!("snapshot");
-            if let Some(id) = refresh {
-                value["refresh"] = id.into();
-            }
-            emit_line(&value.to_string())
+    tx: Sender<Msg>,
+    requests: mpsc::Receiver<(PresenceState, Option<String>)>,
+) {
+    let mut cache = MeetingCache::new();
+    let mut name_reg = None;
+    let mut window_reg = None;
+    let mut retired_name_regs = Vec::new();
+    let mut retired_window_regs = Vec::new();
+    let mut window_reg_attempts = 0;
+    for (presence, refresh) in requests {
+        if refresh.is_some() {
+            cache = MeetingCache::new();
         }
-        Err(_) => true,
-    };
-    ok.then_some(in_meeting)
+        if reconcile_window_handlers(
+            automation,
+            &mut window_reg,
+            &mut retired_window_regs,
+            &mut window_reg_attempts,
+            &tx,
+        ) {
+            eprintln!("teamdeck-helper: window event handlers failed after 3 attempts; relying on the tick");
+        }
+        let snap = build_snapshot(automation, &mut cache, &presence);
+        reconcile_name_handler(
+            automation,
+            &mut name_reg,
+            &mut retired_name_regs,
+            cache.hwnd,
+            snap.in_meeting,
+            &tx,
+        );
+        let mut value = serde_json::to_value(&snap).expect("serialisable snapshot");
+        value["type"] = serde_json::json!("snapshot");
+        if let Some(id) = refresh {
+            value["refresh"] = id.into();
+        }
+        if tx
+            .send(Msg::Snapshot(
+                value.to_string(),
+                snap.in_meeting,
+                cache.hwnd,
+            ))
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
-fn should_emit(dirty: bool, since_emit: Duration, debounce: Duration) -> bool {
-    dirty && since_emit >= debounce
+#[derive(Default)]
+struct Scan {
+    running: bool,
+    dirty: bool,
+    invalidated: bool,
 }
 
-fn loop_wait(dirty: bool, since_emit: Duration, debounce: Duration, tick: Duration) -> Duration {
-    if dirty {
-        debounce.saturating_sub(since_emit)
-    } else {
-        tick
+impl Scan {
+    fn request(&mut self, invalidate: bool) {
+        self.dirty = true;
+        self.invalidated |= self.running && invalidate;
+    }
+
+    fn begin(&mut self) -> bool {
+        if self.running || !self.dirty {
+            return false;
+        }
+        self.running = true;
+        self.dirty = false;
+        true
+    }
+
+    fn complete(&mut self) -> bool {
+        self.running = false;
+        !std::mem::take(&mut self.invalidated)
     }
 }
 
@@ -187,10 +223,6 @@ fn effective_tick(in_meeting: bool, meeting_tick: Duration, idle_tick: Duration)
     } else {
         idle_tick
     }
-}
-
-fn timeout_requires_snapshot(dirty: bool, since_emit: Duration, tick: Duration) -> bool {
-    dirty || since_emit >= tick
 }
 
 fn camera_reader_loop(tx: Sender<Msg>) {
@@ -251,6 +283,17 @@ fn camera_reader_loop(tx: Sender<Msg>) {
 /// Persistent service: streams snapshots, heartbeats and command results on stdout.
 pub(crate) fn serve(automation: &UIAutomation) {
     let (tx, rx) = mpsc::channel::<Msg>();
+    let (requests, scans) = mpsc::channel();
+    let events = tx.clone();
+    std::thread::spawn(move || dispatch(events, rx, requests));
+    snapshot_loop(automation, tx, scans);
+}
+
+fn dispatch(
+    tx: Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    requests: Sender<(PresenceState, Option<String>)>,
+) {
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -270,7 +313,7 @@ pub(crate) fn serve(automation: &UIAutomation) {
         });
     }
 
-    let (action_tx, action_rx) = mpsc::sync_channel(8);
+    let (action_tx, action_rx) = mpsc::sync_channel(crate::command::QUEUE_CAPACITY);
     {
         let tx = tx.clone();
         std::thread::spawn(move || action_worker_loop(action_rx, tx));
@@ -292,74 +335,40 @@ pub(crate) fn serve(automation: &UIAutomation) {
         std::thread::spawn(move || presence_watcher_loop(control, enabled));
     }
     let mut current_presence = PresenceState::disabled();
-    let mut cache = MeetingCache::new();
-    let mut name_reg: Option<NameReg> = None;
-    let mut window_reg = None;
-    let mut retired_name_regs = Vec::new();
-    let mut retired_window_regs = Vec::new();
-    let mut window_reg_attempts = 0;
-    reconcile_window_handlers(
-        automation,
-        &mut window_reg,
-        &mut retired_window_regs,
-        &mut window_reg_attempts,
-        &tx,
-    );
-    if window_reg.is_none() {
-        eprintln!("teamdeck-helper: window event handlers failed to register; retrying");
-    }
-
-    let debounce = Duration::from_millis(150);
     let meeting_tick = Duration::from_secs(5);
     let idle_tick = Duration::from_secs(15);
-    let mut dirty = true;
-    let mut refresh = None;
+    let mut scan = Scan::default();
+    scan.request(false);
+    let mut refresh: Option<String> = None;
     let mut in_meeting = false;
-    let mut last_emit = Instant::now()
-        .checked_sub(debounce)
-        .unwrap_or_else(Instant::now);
+    let mut worker_window = None;
+    let mut last_emit = Instant::now();
     loop {
-        if should_emit(dirty, last_emit.elapsed(), debounce) {
-            match emit_snapshot(
-                automation,
-                &mut cache,
-                &mut name_reg,
-                &mut retired_name_regs,
-                &tx,
-                &current_presence,
-                refresh.take(),
-            ) {
-                None => break,
-                Some(active) => {
-                    in_meeting = active;
-                    last_emit = Instant::now();
-                    dirty = false;
-                }
-            }
-            if reconcile_window_handlers(
-                automation,
-                &mut window_reg,
-                &mut retired_window_regs,
-                &mut window_reg_attempts,
-                &tx,
-            ) {
-                eprintln!(
-                    "teamdeck-helper: window event handlers failed after 3 attempts; relying on the tick"
-                );
-            }
-        }
         let tick = effective_tick(in_meeting, meeting_tick, idle_tick);
-        let wait = loop_wait(dirty, last_emit.elapsed(), debounce, tick);
-        match rx.recv_timeout(wait) {
+        if !scan.running && last_emit.elapsed() >= tick {
+            scan.request(false);
+        }
+        if scan.begin()
+            && requests
+                .send((current_presence.clone(), refresh.clone()))
+                .is_err()
+        {
+            break;
+        }
+        let message = if scan.running {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(tick.saturating_sub(last_emit.elapsed()))
+        };
+        match message {
             Ok(Msg::Cmd(line)) => {
                 if let Some(id) = serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
                     .filter(|v| v["cmd"] == "refresh")
                     .and_then(|v| v["arg"].as_str().map(String::from))
                 {
-                    cache = MeetingCache::new();
                     refresh = Some(id);
-                    dirty = true;
+                    scan.request(true);
                 } else if let Some(on) = parse_log_reading_cmd(&line) {
                     presence_enabled.store(on, Ordering::Release);
                     if presence_control.send(PresenceEvent::Enabled(on)).is_err() {
@@ -370,15 +379,44 @@ pub(crate) fn serve(automation: &UIAutomation) {
                     } else {
                         current_presence = PresenceState::disabled();
                     }
-                    dirty = true;
+                    scan.request(true);
                 } else if let Some(result) = enqueue_command(&line, &action_tx) {
                     if !emit_line(&result) {
                         break;
                     }
-                    dirty = true;
                 }
             }
-            Ok(Msg::Ping) => dirty = true,
+            Ok(Msg::Ping) => scan.request(false),
+            Ok(Msg::Observed(event)) => {
+                if action_tx
+                    .try_send(crate::command::Input::Observed(event))
+                    .is_err()
+                {
+                    eprintln!("teamdeck-helper: event delivery deferred to state reconciliation");
+                }
+                scan.request(false);
+            }
+            Ok(Msg::Snapshot(line, active, hwnd)) => {
+                if scan.complete() {
+                    let window = hwnd.filter(|_| active);
+                    if window != worker_window || refresh.is_some() {
+                        if action_tx
+                            .try_send(crate::command::Input::Meeting(window))
+                            .is_ok()
+                        {
+                            worker_window = window;
+                        } else {
+                            eprintln!("teamdeck-helper: could not prepare command controls");
+                        }
+                    }
+                    if !emit_line(&line) {
+                        break;
+                    }
+                    refresh = None;
+                    in_meeting = active;
+                    last_emit = Instant::now();
+                }
+            }
             Ok(Msg::Started(line)) => {
                 if !emit_line(&line) {
                     break;
@@ -387,21 +425,17 @@ pub(crate) fn serve(automation: &UIAutomation) {
             Ok(Msg::Presence(p)) => {
                 if presence_enabled.load(Ordering::Acquire) {
                     current_presence = PresenceState::from_value(p);
-                    dirty = true;
+                    scan.request(false);
                 }
             }
             Ok(Msg::Result(line)) => {
                 if !emit_line(&line) {
                     break;
                 }
-                dirty = true;
+                scan.request(true);
             }
             Ok(Msg::Eof) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if timeout_requires_snapshot(dirty, last_emit.elapsed(), tick) {
-                    dirty = true;
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => scan.request(false),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -413,51 +447,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_result_invalidates_an_older_scan_and_coalesces_follow_up_events() {
+        let mut scan = Scan::default();
+        scan.request(false);
+        assert!(scan.begin());
+        scan.request(true);
+        for _ in 0..100 {
+            scan.request(false);
+            assert!(!scan.begin());
+        }
+        assert!(!scan.complete(), "do not publish pre-command state");
+        assert!(scan.begin());
+        assert!(scan.complete());
+        assert!(!scan.begin());
+    }
+
+    #[test]
+    fn ordinary_notifications_do_not_starve_snapshot_delivery() {
+        let mut scan = Scan::default();
+        scan.request(false);
+        for _ in 0..10 {
+            assert!(scan.begin());
+            scan.request(false);
+            assert!(scan.complete());
+        }
+    }
+
+    #[test]
     fn heartbeat_line_has_the_versioned_contract() {
         let value: serde_json::Value = serde_json::from_str(&heartbeat_line()).unwrap();
         assert_eq!(value["type"], "heartbeat");
         assert_eq!(value["schema"], SCHEMA);
         assert!(value["ts"].is_number());
-    }
-
-    #[test]
-    fn should_emit_requires_dirty_and_debounce_elapsed() {
-        let d = Duration::from_millis(150);
-        assert!(
-            !should_emit(false, Duration::from_secs(10), d),
-            "clean: never emit"
-        );
-        assert!(
-            !should_emit(true, Duration::from_millis(100), d),
-            "dirty but still within the debounce window"
-        );
-        assert!(
-            should_emit(true, Duration::from_millis(150), d),
-            "dirty and the debounce has elapsed"
-        );
-        assert!(should_emit(true, Duration::from_millis(300), d));
-    }
-
-    #[test]
-    fn loop_wait_debounces_when_dirty_else_idles() {
-        let d = Duration::from_millis(150);
-        let t = Duration::from_secs(1);
-        assert_eq!(
-            loop_wait(false, Duration::ZERO, d, t),
-            t,
-            "clean: wait the idle tick"
-        );
-        assert_eq!(loop_wait(false, Duration::from_secs(9), d, t), t);
-        assert_eq!(
-            loop_wait(true, Duration::from_millis(40), d, t),
-            Duration::from_millis(110),
-            "dirty: wait out the remaining debounce"
-        );
-        assert_eq!(
-            loop_wait(true, Duration::from_millis(200), d, t),
-            Duration::ZERO,
-            "dirty and overdue: emit on the next loop without sleeping"
-        );
     }
 
     #[test]
@@ -474,25 +495,5 @@ mod tests {
             idle,
             "out of a meeting: long backstop, events catch a meeting starting"
         );
-    }
-
-    #[test]
-    fn heartbeat_timeout_does_not_force_an_early_snapshot() {
-        let tick = Duration::from_secs(5);
-        assert!(!timeout_requires_snapshot(
-            false,
-            Duration::from_secs(1),
-            tick
-        ));
-        assert!(timeout_requires_snapshot(
-            false,
-            Duration::from_secs(5),
-            tick
-        ));
-        assert!(timeout_requires_snapshot(
-            true,
-            Duration::from_millis(1),
-            tick
-        ));
     }
 }

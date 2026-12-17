@@ -679,6 +679,10 @@ export class HelperClient {
 		if (!pending) {
 			return;
 		}
+		if (result.cmd !== pending.wire.cmd || (pending.kind === "toggle" && result.target !== pending.wire.target)) {
+			this.#log.warn(`Ignoring mismatched Teams result for command ${result.id}.`);
+			return;
+		}
 		this.#pending.delete(result.id);
 		clearTimeout(pending.timer);
 		const level = result.ok ? "info" : "warn";

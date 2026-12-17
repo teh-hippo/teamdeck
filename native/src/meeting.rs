@@ -71,6 +71,16 @@ impl MeetingCache {
         self.discovered_at = None;
     }
 
+    /// Resolve elements on the action worker's COM thread, never on the event callback.
+    pub(crate) fn prepare(&mut self, automation: &UIAutomation) {
+        if let Some(meeting) = locate_meeting(automation, self, &[]) {
+            discover_controls(automation, self, &meeting);
+            if self.get("microphone-button").is_none() || self.get("hangup-button").is_none() {
+                self.rebind(None);
+            }
+        }
+    }
+
     fn should_refresh_missing(&self) -> bool {
         !self.populated
             || self
