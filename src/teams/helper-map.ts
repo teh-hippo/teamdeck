@@ -10,6 +10,7 @@ export type HelperPresence = { value: string; known: boolean };
 
 /** A snapshot line emitted by the helper's `serve` mode (see `native/`). */
 export type HelperSnapshot = {
+	refresh?: string;
 	type: "snapshot";
 	schema: number;
 	ts: number;

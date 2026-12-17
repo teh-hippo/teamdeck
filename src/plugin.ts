@@ -9,6 +9,7 @@ import { teams } from "./teams/client";
 
 // Not "trace": it logs every Stream Deck↔plugin message, far noisier than needed.
 streamDeck.logger.setLevel("info");
+streamDeck.system.onSystemDidWakeUp(() => teams.wake());
 
 streamDeck.actions.registerAction(new Mute());
 streamDeck.actions.registerAction(new Camera());

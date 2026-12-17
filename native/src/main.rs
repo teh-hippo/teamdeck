@@ -7,6 +7,7 @@ mod command;
 mod handlers;
 mod labels;
 mod meeting;
+mod power;
 mod presence;
 mod serve;
 mod snapshot;
@@ -19,6 +20,7 @@ use uiautomation::UIAutomation;
 fn main() {
     let serve_mode = std::env::args().nth(1).as_deref() == Some("serve");
     if serve_mode {
+        power::subscribe();
         start_heartbeat_writer();
     }
     let automation = match UIAutomation::new() {

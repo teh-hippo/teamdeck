@@ -16,6 +16,8 @@ import type { Listener, ReactionType, TeamsSnapshot, ToggleStateField } from "./
 const MAX_RESTART_DELAY = 30_000;
 const INITIAL_RESTART_DELAY = 100;
 const HEARTBEAT_TIMEOUT = 1_800;
+const WAKE_TIMEOUT = 5_000;
+const SNAPSHOT_TIMEOUT = 20_000;
 
 type HelperLogger = { info(message: string): void; warn(message: string): void };
 
@@ -57,9 +59,11 @@ type HelperStarted = {
 
 type ToggleWaiter = { target: boolean; resolve(ok: boolean): void };
 type ToggleEntry = { desired: boolean; inFlight?: number; waiters: ToggleWaiter[] };
-type Pending =
-	| { kind: "toggle"; wire: WireCommand; control: ToggleCommand; timer?: ReturnType<typeof setTimeout> }
-	| { kind: "command"; wire: WireCommand; resolve(ok: boolean): void; timer?: ReturnType<typeof setTimeout> };
+type Pending = {
+	wire: WireCommand;
+	timer?: ReturnType<typeof setTimeout>;
+	started?: boolean;
+} & ({ kind: "toggle"; control: ToggleCommand } | { kind: "command"; resolve(ok: boolean): void });
 
 const TOGGLE_FIELDS: Record<ToggleCommand, ToggleStateField> = {
 	"set-mute": "isMuted",
@@ -141,6 +145,12 @@ export class HelperClient {
 	#restartDelay = INITIAL_RESTART_DELAY;
 	#restartTimer?: ReturnType<typeof setTimeout>;
 	#watchdogTimer?: ReturnType<typeof setTimeout>;
+	#progressTimer?: ReturnType<typeof setTimeout>;
+	#suspended = false;
+	#refresh?: string;
+	#refreshSequence = 0;
+	#recoveryStart?: number;
+	#lastOutput = 0;
 	#heartbeatSeen = false;
 	#snapshotSeen = false;
 	#nextCommandId = 1;
@@ -191,7 +201,8 @@ export class HelperClient {
 			clearTimeout(timer);
 		}
 		this.#replayTimers.clear();
-		clearTimeout(this.#watchdogTimer);
+		this.#clearHealth();
+		this.#recoveryStart = undefined;
 		this.#failAllPending();
 		const proc = this.#proc;
 		this.#proc = undefined;
@@ -205,6 +216,35 @@ export class HelperClient {
 		if (!this.#proc && !this.#stopped) {
 			this.#spawn();
 		}
+	}
+
+	wake(): void {
+		if (!this.#proc || this.#stopped || this.#refresh) {
+			return;
+		}
+		this.#suspended = false;
+		this.#refresh = String(++this.#refreshSequence);
+		this.#invalidateState("resume");
+		this.#sendControl("refresh", this.#refresh);
+		this.#armWatchdog(WAKE_TIMEOUT);
+		this.#armProgress(WAKE_TIMEOUT);
+	}
+
+	#invalidateState(reason: string): void {
+		const now = Date.now();
+		this.#log.info(`Teams helper ${reason} outputGapMs=${now - this.#lastOutput} pending=${this.#pending.size}`);
+		this.#recoveryStart = now;
+		this.#heartbeatSeen = false;
+		this.#snapshotSeen = false;
+		this.#failAllPending();
+		this.#setSnapshot(HELPER_DISCONNECTED);
+	}
+
+	#clearHealth(): void {
+		clearTimeout(this.#watchdogTimer);
+		clearTimeout(this.#progressTimer);
+		this.#suspended = false;
+		this.#refresh = undefined;
 	}
 
 	toggleMute(): Promise<boolean> {
@@ -234,6 +274,9 @@ export class HelperClient {
 	}
 
 	#toggle(control: ToggleCommand): Promise<boolean> {
+		if (this.#suspended || this.#refresh) {
+			return Promise.resolve(false);
+		}
 		const field = TOGGLE_FIELDS[control];
 		const existing = this.#toggles.get(control);
 		const current = existing?.desired ?? this.#snapshot.state[field];
@@ -266,6 +309,9 @@ export class HelperClient {
 	}
 
 	#command(cmd: string, arg?: string): Promise<boolean> {
+		if (this.#suspended || this.#refresh) {
+			return Promise.resolve(false);
+		}
 		return new Promise<boolean>((resolve) => {
 			const wire: WireCommand = { id: this.#nextCommandId++, cmd, ...(arg === undefined ? {} : { arg }) };
 			this.#pending.set(wire.id, { kind: "command", wire, resolve });
@@ -282,6 +328,11 @@ export class HelperClient {
 		}
 		try {
 			stdin.write(`${JSON.stringify(wire)}\n`);
+			const pending = this.#pending.get(wire.id);
+			if (pending && !pending.started) {
+				// Allow each preceding command its full execution budget.
+				pending.timer = setTimeout(() => this.#commandTimedOut(wire.id), 3_000 * this.#pending.size);
+			}
 			return true;
 		} catch (error) {
 			this.#log.warn(`Teams helper write failed for command ${wire.id}: ${String(error)}`);
@@ -302,25 +353,58 @@ export class HelperClient {
 	}
 
 	#commandTimedOut(id: number): void {
-		if (!this.#pending.has(id)) {
+		const pending = this.#pending.get(id);
+		if (!pending) {
 			return;
 		}
-		this.#log.warn(`Teams helper command ${id} timed out.`);
+		this.#log.warn(
+			`Teams helper command ${id} timed out cmd=${pending.wire.cmd} phase=${pending.started ? "execution" : "queue"} outputGapMs=${Date.now() - this.#lastOutput}`,
+		);
 		this.#killAndRespawn(`command ${id} timed out`);
 	}
 
-	#armWatchdog(): void {
+	#armProgress(timeout: number): void {
+		clearTimeout(this.#progressTimer);
+		const start = Date.now();
+		this.#progressTimer = setTimeout(() => {
+			if (this.#recoverDelayedTimer(Date.now() - start - timeout)) {
+				return;
+			}
+			this.#log.warn(
+				`Teams snapshot timed out elapsedMs=${Date.now() - start} outputGapMs=${Date.now() - this.#lastOutput}`,
+			);
+			this.#killAndRespawn("snapshot timed out", false);
+		}, timeout);
+		this.#progressTimer.unref?.();
+	}
+
+	#recoverDelayedTimer(late: number): boolean {
+		if (late < 500 || this.#refresh) {
+			return false;
+		}
+		this.#log.info(`Teams watchdog delayed schedulingDelayMs=${late}`);
+		this.wake();
+		return true;
+	}
+
+	#armWatchdog(timeout = HEARTBEAT_TIMEOUT): void {
 		clearTimeout(this.#watchdogTimer);
 		const proc = this.#proc;
 		if (!proc || this.#stopped) {
 			return;
 		}
+		this.#lastOutput = Date.now();
 		this.#watchdogTimer = setTimeout(() => {
 			if (!this.#stopped && this.#proc === proc) {
-				this.#log.warn("Teams helper heartbeat timed out.");
+				const elapsed = Date.now() - this.#lastOutput;
+				const late = elapsed - timeout;
+				if (this.#recoverDelayedTimer(late)) {
+					return;
+				}
+				this.#log.warn(`Teams helper heartbeat timed out elapsedMs=${elapsed} schedulingDelayMs=${Math.max(0, late)}`);
 				this.#killAndRespawn("heartbeat timed out", false);
 			}
-		}, HEARTBEAT_TIMEOUT);
+		}, timeout);
 		this.#watchdogTimer.unref?.();
 	}
 
@@ -399,7 +483,8 @@ export class HelperClient {
 		}
 		const dead = this.#proc;
 		this.#proc = undefined;
-		clearTimeout(this.#watchdogTimer);
+		this.#clearHealth();
+		this.#recoveryStart ??= Date.now();
 		this.#prepareRestart();
 		try {
 			dead?.kill();
@@ -425,6 +510,7 @@ export class HelperClient {
 		this.#heartbeatSeen = false;
 		this.#snapshotSeen = false;
 		this.#armWatchdog();
+		this.#armProgress(SNAPSHOT_TIMEOUT);
 
 		if (proc.stdout) {
 			createInterface({ input: proc.stdout }).on("line", (line) => {
@@ -449,7 +535,8 @@ export class HelperClient {
 				return;
 			}
 			this.#proc = undefined;
-			clearTimeout(this.#watchdogTimer);
+			this.#clearHealth();
+			this.#recoveryStart ??= Date.now();
 			this.#prepareRestart();
 			this.#setSnapshot(HELPER_DISCONNECTED);
 			if (!this.#stopped) {
@@ -487,7 +574,23 @@ export class HelperClient {
 			this.#killAndRespawn("schema mismatch", false);
 			return;
 		}
-		this.#armWatchdog();
+		if (message.type === "suspend") {
+			this.#clearHealth();
+			this.#suspended = true;
+			this.#invalidateState("suspend");
+			return;
+		}
+		if (message.type === "resume") {
+			this.wake();
+			return;
+		}
+		if (this.#suspended) {
+			return;
+		}
+		if (this.#refresh && message.type !== "heartbeat" && message.refresh !== this.#refresh) {
+			return;
+		}
+		this.#armWatchdog(this.#refresh && message.type === "heartbeat" ? WAKE_TIMEOUT : HEARTBEAT_TIMEOUT);
 		if (message.type === "heartbeat") {
 			this.#heartbeatSeen = true;
 			this.#markHealthy();
@@ -512,7 +615,9 @@ export class HelperClient {
 			this.#log.warn(`Ignoring malformed Teams helper snapshot: ${String(error)}`);
 			return;
 		}
+		this.#refresh = undefined;
 		this.#snapshotSeen = true;
+		this.#armProgress(snapshot.state.isInMeeting ? 10_000 : SNAPSHOT_TIMEOUT);
 		this.#setSnapshot(snapshot);
 		this.#reportCompatibilityIssues(snapshot.compatibilityIssues);
 		this.#markHealthy();
@@ -521,6 +626,10 @@ export class HelperClient {
 
 	#markHealthy(): void {
 		if (this.#heartbeatSeen && this.#snapshotSeen) {
+			if (this.#recoveryStart !== undefined) {
+				this.#log.info(`Teams helper recovered recoveryMs=${Date.now() - this.#recoveryStart}`);
+				this.#recoveryStart = undefined;
+			}
 			this.#restartDelay = INITIAL_RESTART_DELAY;
 		}
 	}
@@ -555,9 +664,11 @@ export class HelperClient {
 
 	#handleStarted(started: HelperStarted): void {
 		const pending = this.#pending.get(started.id);
-		if (!pending || pending.wire.cmd !== started.cmd || pending.timer !== undefined) {
+		if (!pending || pending.wire.cmd !== started.cmd || pending.started) {
 			return;
 		}
+		clearTimeout(pending.timer);
+		pending.started = true;
 		const deadline =
 			started.cmd === "react" || started.cmd === "leave" ? 3_000 : started.cmd === "set-hand" ? 2_500 : 2_000;
 		pending.timer = setTimeout(() => this.#commandTimedOut(started.id), deadline);

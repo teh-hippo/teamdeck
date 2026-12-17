@@ -144,6 +144,7 @@ fn emit_snapshot(
     retired_name_regs: &mut Vec<NameReg>,
     tx: &Sender<Msg>,
     presence: &PresenceState,
+    refresh: Option<String>,
 ) -> Option<bool> {
     let snap = build_snapshot(automation, cache, presence);
     let in_meeting = snap.in_meeting;
@@ -158,6 +159,9 @@ fn emit_snapshot(
     let ok = match serde_json::to_value(&snap) {
         Ok(mut value) => {
             value["type"] = serde_json::json!("snapshot");
+            if let Some(id) = refresh {
+                value["refresh"] = id.into();
+            }
             emit_line(&value.to_string())
         }
         Err(_) => true,
@@ -309,6 +313,7 @@ pub(crate) fn serve(automation: &UIAutomation) {
     let meeting_tick = Duration::from_secs(5);
     let idle_tick = Duration::from_secs(15);
     let mut dirty = true;
+    let mut refresh = None;
     let mut in_meeting = false;
     let mut last_emit = Instant::now()
         .checked_sub(debounce)
@@ -322,6 +327,7 @@ pub(crate) fn serve(automation: &UIAutomation) {
                 &mut retired_name_regs,
                 &tx,
                 &current_presence,
+                refresh.take(),
             ) {
                 None => break,
                 Some(active) => {
@@ -346,7 +352,15 @@ pub(crate) fn serve(automation: &UIAutomation) {
         let wait = loop_wait(dirty, last_emit.elapsed(), debounce, tick);
         match rx.recv_timeout(wait) {
             Ok(Msg::Cmd(line)) => {
-                if let Some(on) = parse_log_reading_cmd(&line) {
+                if let Some(id) = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .filter(|v| v["cmd"] == "refresh")
+                    .and_then(|v| v["arg"].as_str().map(String::from))
+                {
+                    cache = MeetingCache::new();
+                    refresh = Some(id);
+                    dirty = true;
+                } else if let Some(on) = parse_log_reading_cmd(&line) {
                     presence_enabled.store(on, Ordering::Release);
                     if presence_control.send(PresenceEvent::Enabled(on)).is_err() {
                         eprintln!("teamdeck-helper: presence reader unavailable");

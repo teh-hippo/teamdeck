@@ -400,24 +400,102 @@ test("a timed-out toggle is replayed after the replacement becomes healthy", asy
 	assert.equal(await completed, true);
 });
 
-test("queued commands have no deadline until native execution starts", async () => {
+test("queued commands get a separate execution budget after waiting behind another command", async () => {
 	mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
 	const { client, procs } = makeClient();
 	client.start();
 	procs[0].line(validSnapshot());
 	await flush();
 
-	const completed = client.react("like");
-	for (let i = 0; i < 6; i++) {
-		mock.timers.tick(1_500);
+	const first = client.react("like");
+	const completed = client.react("love");
+	procs[0].line(started(1, "react"));
+	await flush();
+	mock.timers.tick(1_400);
+	procs[0].line(heartbeat);
+	await flush();
+	mock.timers.tick(1_400);
+	procs[0].line(result(1, "react"));
+	assert.equal(await first, true);
+	mock.timers.tick(500);
+	procs[0].line(started(2, "react", 3_300));
+	await flush();
+	mock.timers.tick(1_500);
+	assert.equal(procs.length, 1);
+	procs[0].line(result(2, "react", { queueMs: 3_300 }));
+	await flush();
+	assert.equal(await completed, true);
+});
+
+test("suspend cancels pending work and resume requires a matching fresh snapshot", async () => {
+	mock.timers.enable({ apis: ["Date", "setTimeout"] });
+	const { client, procs } = makeClient();
+	client.start();
+	const proc = procs[0];
+	proc.line(validSnapshot());
+	await flush();
+	const pending = client.toggleMute();
+	proc.line(started(1, "set-mute"));
+	proc.line({ ...heartbeat, type: "suspend" });
+	assert.equal(await pending, false);
+	mock.timers.tick(60_000);
+	assert.equal(proc.killed, false);
+	proc.line({ ...heartbeat, type: "resume" });
+	await flush();
+	client.wake();
+	assert.deepEqual(JSON.parse(proc.stdin.writes[1]), { cmd: "refresh", arg: "1" });
+	mock.timers.tick(2_500);
+	proc.line(validSnapshot());
+	proc.line(validSnapshot({ refresh: "0" }));
+	await flush();
+	assert.equal(client.snapshot.connected, false);
+	assert.equal(await client.leave(), false);
+	proc.line(validSnapshot({ refresh: "1" }));
+	await flush();
+	assert.equal(client.snapshot.connected, true);
+	assert.equal(proc.stdin.writes.length, 2);
+});
+
+test("a delayed watchdog probes once but a missing refresh still forces recovery", async () => {
+	mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+	const { client, procs } = makeClient();
+	client.start();
+	mock.timers.tick(60_000);
+	assert.equal(procs[0].killed, false);
+	assert.equal(JSON.parse(procs[0].stdin.writes[0]).cmd, "refresh");
+	procs[0].line(heartbeat);
+	await flush();
+	mock.timers.tick(5_000);
+	assert.equal(procs[0].killed, true);
+});
+
+test("heartbeats cannot mask stalled snapshot acquisition", async () => {
+	mock.timers.enable({ apis: ["setTimeout"] });
+	const { client, procs } = makeClient();
+	client.start();
+	procs[0].line(validSnapshot());
+	await flush();
+	for (let i = 0; i < 9; i++) {
+		mock.timers.tick(1_000);
 		procs[0].line(heartbeat);
 		await flush();
 	}
-	assert.equal(procs.length, 1);
-	procs[0].line(started(1, "react", 10_000));
-	procs[0].line(result(1, "react", { queueMs: 10_000 }));
+	assert.equal(procs[0].killed, false);
+	mock.timers.tick(1_000);
+	assert.equal(procs[0].killed, true);
+});
+
+test("a worker that never starts a command is replaced despite fresh snapshots", async () => {
+	mock.timers.enable({ apis: ["setTimeout"] });
+	const { client, procs } = makeClient();
+	client.start();
+	const pending = client.react("like");
+	mock.timers.tick(1_500);
+	procs[0].line(validSnapshot());
 	await flush();
-	assert.equal(await completed, true);
+	mock.timers.tick(1_500);
+	assert.equal(await pending, false);
+	assert.equal(procs[0].killed, true);
 });
 
 test("a replay fails within a bounded time when no replacement snapshot arrives", async () => {
