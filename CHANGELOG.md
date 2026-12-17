@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.63](https://github.com/teh-hippo/teamdeck/compare/v0.6.62...v0.6.63) (2026-12-17)
+
+
+### Bug Fixes
+
+* refresh Teams state after wake and detect stalled helper work ([40627cc](https://github.com/teh-hippo/teamdeck/commit/40627cce9412f295e6eb84c58ff5fa72a4cc9b7b))
+
+
+### Performance Improvements
+
+* confirm Teams controls asynchronously and prepare them on meeting detection ([14f3030](https://github.com/teh-hippo/teamdeck/commit/14f30301bf91c02db36be09f34ab4774670df687))
+
 ## [0.6.62](https://github.com/teh-hippo/teamdeck/compare/v0.6.61...v0.6.62) (2026-12-16)
 
 
