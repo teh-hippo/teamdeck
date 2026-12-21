@@ -1,6 +1,20 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>teh-hippo/common-repo-configs//renovate/default.json5"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "mise.toml repeats the Rust version as the Windows toolchain the helper runs. Move those copies with the tools entry so the helper never runs a stale toolchain without rustfmt.",
+      "managerFilePatterns": ["/^mise\\.toml$/"],
+      "matchStrings": [
+        "rustup toolchain install (?<currentValue>\\d+\\.\\d+\\.\\d+)-x86_64-pc-windows-msvc",
+        "TEAMDECK_RUST_TOOLCHAIN = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)-x86_64-pc-windows-msvc\""
+      ],
+      "depNameTemplate": "rust",
+      "packageNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
   "packageRules": [
     {
       "description": "Temporary: block TypeScript 7 (native compiler). @rollup/plugin-typescript reads the TS compiler enum API (ModuleKind) at load and throws under TS7, so the build cannot run. Remove this rule once the rollup TypeScript plugin and the rest of the toolchain support TypeScript 7. See PR #55.",
