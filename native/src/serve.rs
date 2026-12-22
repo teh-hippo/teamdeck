@@ -3,7 +3,7 @@ use crate::handlers::{reconcile_name_handler, reconcile_window_handlers};
 use crate::labels::{
     control_signal, is_actuable, teams_webcam_in_use, CAMERA_LABELS, HAND_LABELS, MUTE_LABELS,
 };
-use crate::meeting::{cached_elem, locate_meeting, top_cache_request, MeetingCache};
+use crate::meeting::{cached_elem, locate_meeting, MeetingCache};
 use crate::presence::{presence_reader_loop, presence_watcher_loop, PresenceEvent};
 use crate::snapshot::{
     known, now_ms, Controls, Presence, PresenceState, Signal, Signals, Snapshot, SCHEMA,
@@ -13,14 +13,60 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use uiautomation::types::TreeScope;
-use uiautomation::{UIAutomation, UIElement};
-use windows::core::w;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use uiautomation::types::Handle;
+use uiautomation::UIAutomation;
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
     REG_NOTIFY_CHANGE_LAST_SET,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+};
+
+#[derive(Default)]
+struct Desktop {
+    teams: Vec<isize>,
+    sharing: bool,
+}
+
+const SHARING_PREFIX: &str = "Sharing control bar";
+
+impl Desktop {
+    fn record(&mut self, hwnd: isize, class: &[u16], title: &[u16]) {
+        if class.iter().copied().eq("TeamsWebView".encode_utf16()) {
+            self.teams.push(hwnd);
+        }
+        self.sharing |= title
+            .iter()
+            .copied()
+            .take(SHARING_PREFIX.len())
+            .eq(SHARING_PREFIX.encode_utf16());
+    }
+
+    fn scan() -> Self {
+        unsafe extern "system" fn visit(hwnd: HWND, context: LPARAM) -> BOOL {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let mut class = [0; 256];
+                let mut title = [0; SHARING_PREFIX.len() + 1];
+                let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+                let m = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+                let desktop = unsafe { &mut *(context.0 as *mut Desktop) };
+                desktop.record(hwnd.0 as isize, &class[..n], &title[..m]);
+            }
+            BOOL(1)
+        }
+
+        let mut desktop = Self::default();
+        // EnumWindows invokes the callback synchronously; no UIA calls inside the walk.
+        let context = LPARAM(std::ptr::from_mut(&mut desktop) as isize);
+        if let Err(error) = unsafe { EnumWindows(Some(visit), context) } {
+            eprintln!("snapshot enumeration failed: {error}");
+        }
+        desktop
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Stage {
@@ -67,32 +113,14 @@ pub(crate) fn build_snapshot(
         presence: presence.clone(),
     };
 
-    // One cached top-level pass: Teams-running (any TeamsWebView), screen-sharing (sibling "Sharing control bar" window), and the TeamsWebView meeting candidates.
-    let mut sharing = false;
-    let mut candidates: Vec<UIElement> = Vec::new();
-    stage(Some("root"));
-    if let (Ok(root), Ok(true_cond), Ok(req)) = (
-        automation.get_root_element(),
-        automation.create_true_condition(),
-        top_cache_request(automation),
-    ) {
-        stage(Some("windows"));
-        if let Ok(top) = root.find_all_build_cache(TreeScope::Children, &true_cond, &req) {
-            stage(Some("window-properties"));
-            for w in &top {
-                if w.get_cached_classname().unwrap_or_default() == "TeamsWebView" {
-                    snap.teams_running = true;
-                    candidates.push(w.clone());
-                }
-                if w.get_cached_name()
-                    .unwrap_or_default()
-                    .starts_with("Sharing control bar")
-                {
-                    sharing = true;
-                }
-            }
-        }
-    }
+    stage(Some("windows"));
+    let Desktop { teams, sharing } = Desktop::scan();
+    snap.teams_running = !teams.is_empty();
+    stage(Some("teams-elements"));
+    let candidates: Vec<_> = teams
+        .into_iter()
+        .filter_map(|h| automation.element_from_handle(Handle::from(h)).ok())
+        .collect();
 
     stage(Some("meeting"));
     if let Some(m) = locate_meeting(automation, cache, &candidates) {
@@ -489,6 +517,18 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_teams_windows_become_candidates_but_sharing_can_be_a_sibling() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let mut desktop = Desktop::default();
+        desktop.record(1, &wide("TeamsWebViewOther"), &wide("Sharing control"));
+        assert!(!desktop.sharing);
+        desktop.record(2, &wide("Other"), &wide("Sharing control bar - Teams"));
+        desktop.record(3, &wide("TeamsWebView"), &[]);
+        assert!(desktop.sharing);
+        assert_eq!(desktop.teams, [3]);
+    }
 
     #[test]
     fn a_result_invalidates_an_older_scan_and_coalesces_follow_up_events() {

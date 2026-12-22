@@ -36,11 +36,14 @@ at or below 1.5 seconds p95, and helper recovery at or below two seconds.
 
 A pre-commit hook runs a secret scan with Node, so keep Node on your PATH when committing.
 
-## Windows snapshot diagnostic build (22 December 2026)
+## Windows EnumWindows build (23 December 2026)
 
 The local installation pairs the unchanged `0.6.62.0` plugin with a diagnostic `0.6.63` x64
 release-mode helper built with Rust 1.98.1, not a packaged release.
 Only `bin\teamdeck-helper.exe` was replaced.
+From 09:19 AEDT, `stage=windows` measures Win32 `EnumWindows` discovery rather than the
+desktop-wide UI Automation query.  `stage=teams-elements` measures conversion of matching
+`TeamsWebView` handles to UI Automation elements.
 Command handling and watchdog thresholds are unchanged.
 
 In Windows PowerShell, follow the current plugin log (older rotations use `.1.log`, etc.):
@@ -57,18 +60,30 @@ Compare `stage` and `elapsedMs` with the next snapshot timeout and `recoveryMs`.
 ### Roll back the helper
 
 Quit Stream Deck from the system tray, then run the following in Windows PowerShell.
+The default restores the 22 December diagnostic helper with desktop-wide UI Automation.
+To restore the original pre-diagnostic helper instead, set `$restoreOriginal` to `$true`.
 The SHA-256 checks prevent overwriting a later installation or restoring an unexpected backup.
 
 ```powershell
 $plugin = Join-Path $env:APPDATA 'Elgato\StreamDeck\Plugins\io.github.teh-hippo.teamdeck.sdPlugin'
 $helper = "$plugin\bin\teamdeck-helper.exe"
-$backup = "$helper.pre-diag-20261222"
+$restoreOriginal = $false
+$enumWindows = 'cee20f2fbe843803d10e1ba37956794b982eb6b936f7f38c22ecb3350cf6d1b5'
 $diagnostic = 'd13e10ca200439a71e726487e6e161527ac0b6d2f950668019e2290186c93028'
 $original = '8d710d26baedff46db028bff2fe836a418d2ff2d3d3922ae9c7313e5e5e39adb'
-if ((Get-FileHash $helper).Hash -ne $diagnostic) { throw 'Installed helper has changed' }
-if ((Get-FileHash $backup).Hash -ne $original) { throw 'Backup does not match' }
+$installed = (Get-FileHash $helper -ErrorAction Stop).Hash
+$backup = "$helper.pre-enum-20261223"
+$expected = $diagnostic
+if ($restoreOriginal) {
+    $backup = "$helper.pre-diag-20261222"
+    $expected = $original
+}
+if ($installed -ne $enumWindows -and !($restoreOriginal -and $installed -eq $diagnostic)) {
+    throw 'Installed helper has changed'
+}
+if ((Get-FileHash $backup).Hash -ne $expected) { throw 'Backup does not match' }
 Copy-Item $backup $helper -Force -ErrorAction Stop
-if ((Get-FileHash $helper).Hash -ne $original) { throw 'Restore verification failed' }
+if ((Get-FileHash $helper).Hash -ne $expected) { throw 'Restore verification failed' }
 ```
 
 Reopen Stream Deck and confirm a new `Teams UIA helper started.` entry in the current log.

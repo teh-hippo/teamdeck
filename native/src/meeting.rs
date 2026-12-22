@@ -12,7 +12,7 @@ const CONTROL_IDS: &[&str] = &[
     "reaction-menu-button",
 ];
 
-/// Cache request prefetching ClassName+Name so the top-level walk reads them locally (no per-window round-trip).
+/// Prefetch class and name for window event callbacks.
 pub(crate) fn top_cache_request(
     automation: &UIAutomation,
 ) -> uiautomation::Result<uiautomation::core::UICacheRequest> {
@@ -211,8 +211,7 @@ fn find_meeting_window(automation: &UIAutomation) -> Option<UIElement> {
     top.into_iter().find(|w| is_meeting_window(automation, w))
 }
 
-/// The top-level TeamsWebView windows (meeting-window candidates) for `locate_meeting`. The snapshot
-/// path collects these inline during its single top-level pass; the command path enumerates here.
+/// Fallback meeting candidates for the command worker.
 pub(crate) fn top_teamswebviews(automation: &UIAutomation) -> Vec<UIElement> {
     let (Ok(root), Ok(true_cond)) = (
         automation.get_root_element(),
