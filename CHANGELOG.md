@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.64](https://github.com/teh-hippo/teamdeck/compare/v0.6.63...v0.6.64) (2026-12-22)
+
+
+### Performance Improvements
+
+* filter snapshot windows with EnumWindows before UI Automation ([0e5c891](https://github.com/teh-hippo/teamdeck/commit/0e5c891ebd84e5c81c2a54a4f6c26c3fa490797d))
+
 ## [0.6.63](https://github.com/teh-hippo/teamdeck/compare/v0.6.62...v0.6.63) (2026-12-17)
 
 
