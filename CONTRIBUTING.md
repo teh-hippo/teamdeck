@@ -36,6 +36,43 @@ at or below 1.5 seconds p95, and helper recovery at or below two seconds.
 
 A pre-commit hook runs a secret scan with Node, so keep Node on your PATH when committing.
 
+## Windows snapshot diagnostic build (22 December 2026)
+
+The local installation pairs the unchanged `0.6.62.0` plugin with a diagnostic `0.6.63` x64
+release-mode helper built with Rust 1.98.1, not a packaged release.
+Only `bin\teamdeck-helper.exe` was replaced.
+Command handling and watchdog thresholds are unchanged.
+
+In Windows PowerShell, follow the current plugin log (older rotations use `.1.log`, etc.):
+
+```powershell
+$plugin = Join-Path $env:APPDATA 'Elgato\StreamDeck\Plugins\io.github.teh-hippo.teamdeck.sdPlugin'
+Get-Content "$plugin\logs\io.github.teh-hippo.teamdeck.0.log" -Tail 50 -Wait
+```
+
+Look for `snapshot completed` (stage took at least 500 ms) and `snapshot pending` (stage
+still running after at least one second, sampled on each heartbeat).
+Compare `stage` and `elapsedMs` with the next snapshot timeout and `recoveryMs`.
+
+### Roll back the helper
+
+Quit Stream Deck from the system tray, then run the following in Windows PowerShell.
+The SHA-256 checks prevent overwriting a later installation or restoring an unexpected backup.
+
+```powershell
+$plugin = Join-Path $env:APPDATA 'Elgato\StreamDeck\Plugins\io.github.teh-hippo.teamdeck.sdPlugin'
+$helper = "$plugin\bin\teamdeck-helper.exe"
+$backup = "$helper.pre-diag-20261222"
+$diagnostic = 'd13e10ca200439a71e726487e6e161527ac0b6d2f950668019e2290186c93028'
+$original = '8d710d26baedff46db028bff2fe836a418d2ff2d3d3922ae9c7313e5e5e39adb'
+if ((Get-FileHash $helper).Hash -ne $diagnostic) { throw 'Installed helper has changed' }
+if ((Get-FileHash $backup).Hash -ne $original) { throw 'Backup does not match' }
+Copy-Item $backup $helper -Force -ErrorAction Stop
+if ((Get-FileHash $helper).Hash -ne $original) { throw 'Restore verification failed' }
+```
+
+Reopen Stream Deck and confirm a new `Teams UIA helper started.` entry in the current log.
+
 ## Commit messages
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`,

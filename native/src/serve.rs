@@ -22,6 +22,28 @@ use windows::Win32::System::Registry::{
     REG_NOTIFY_CHANGE_LAST_SET,
 };
 
+#[derive(Clone, Copy)]
+struct Stage {
+    name: &'static str,
+    start: Instant,
+}
+
+static ACTIVE: std::sync::Mutex<Option<Stage>> = std::sync::Mutex::new(None);
+
+fn stage(next: Option<&'static str>) {
+    let now = Instant::now();
+    let previous = std::mem::replace(
+        &mut *ACTIVE.lock().unwrap(),
+        next.map(|name| Stage { name, start: now }),
+    );
+    if let Some(previous) = previous {
+        let ms = now.duration_since(previous.start).as_millis();
+        if ms >= 500 {
+            eprintln!("snapshot completed stage={} elapsedMs={ms}", previous.name);
+        }
+    }
+}
+
 pub(crate) fn build_snapshot(
     automation: &UIAutomation,
     cache: &mut MeetingCache,
@@ -48,12 +70,15 @@ pub(crate) fn build_snapshot(
     // One cached top-level pass: Teams-running (any TeamsWebView), screen-sharing (sibling "Sharing control bar" window), and the TeamsWebView meeting candidates.
     let mut sharing = false;
     let mut candidates: Vec<UIElement> = Vec::new();
+    stage(Some("root"));
     if let (Ok(root), Ok(true_cond), Ok(req)) = (
         automation.get_root_element(),
         automation.create_true_condition(),
         top_cache_request(automation),
     ) {
+        stage(Some("windows"));
         if let Ok(top) = root.find_all_build_cache(TreeScope::Children, &true_cond, &req) {
+            stage(Some("window-properties"));
             for w in &top {
                 if w.get_cached_classname().unwrap_or_default() == "TeamsWebView" {
                     snap.teams_running = true;
@@ -69,23 +94,30 @@ pub(crate) fn build_snapshot(
         }
     }
 
+    stage(Some("meeting"));
     if let Some(m) = locate_meeting(automation, cache, &candidates) {
+        stage(Some("microphone-lookup"));
         // The mic read is the liveness gate: present => in a meeting (else drop the cache and bail).
         match cached_elem(automation, cache, &m, "microphone-button") {
             Some(mic) => {
                 snap.in_meeting = true;
                 snap.teams_running = true;
+                stage(Some("microphone-state"));
                 snap.signals.mute = control_signal(&mic, MUTE_LABELS);
+                stage(Some("camera"));
                 snap.signals.camera = match cached_elem(automation, cache, &m, "video-button") {
                     Some(video) => control_signal(&video, CAMERA_LABELS),
                     None => Signal::unknown(),
                 };
+                stage(Some("hand"));
                 snap.signals.hand = match cached_elem(automation, cache, &m, "raisehands-button") {
                     Some(hand) => control_signal(&hand, HAND_LABELS),
                     None => Signal::unknown(),
                 };
+                stage(Some("leave"));
                 snap.controls.leave = cached_elem(automation, cache, &m, "hangup-button")
                     .is_some_and(|element| is_actuable(&element));
+                stage(Some("reaction"));
                 snap.controls.react = cached_elem(automation, cache, &m, "reaction-menu-button")
                     .is_some_and(|element| is_actuable(&element));
                 snap.signals.sharing = known(sharing, "uia-window");
@@ -99,6 +131,7 @@ pub(crate) fn build_snapshot(
         snap.presence.known = false;
     }
 
+    stage(None);
     snap
 }
 
@@ -134,6 +167,13 @@ pub(crate) fn start_heartbeat_writer() {
         if !emit_line(&heartbeat_line()) {
             break;
         }
+        let active = *ACTIVE.lock().unwrap();
+        if let Some(active) = active {
+            let ms = active.start.elapsed().as_millis();
+            if ms >= 1000 {
+                eprintln!("snapshot pending stage={} elapsedMs={ms}", active.name);
+            }
+        }
         std::thread::sleep(Duration::from_secs(1));
     });
 }
@@ -150,6 +190,7 @@ fn snapshot_loop(
     let mut retired_window_regs = Vec::new();
     let mut window_reg_attempts = 0;
     for (presence, refresh) in requests {
+        stage(Some("window-handlers"));
         if refresh.is_some() {
             cache = MeetingCache::new();
         }
@@ -163,6 +204,7 @@ fn snapshot_loop(
             eprintln!("teamdeck-helper: window event handlers failed after 3 attempts; relying on the tick");
         }
         let snap = build_snapshot(automation, &mut cache, &presence);
+        stage(Some("name-handler"));
         reconcile_name_handler(
             automation,
             &mut name_reg,
@@ -171,6 +213,7 @@ fn snapshot_loop(
             snap.in_meeting,
             &tx,
         );
+        stage(Some("publish"));
         let mut value = serde_json::to_value(&snap).expect("serialisable snapshot");
         value["type"] = serde_json::json!("snapshot");
         if let Some(id) = refresh {
@@ -186,6 +229,7 @@ fn snapshot_loop(
         {
             break;
         }
+        stage(None);
     }
 }
 
