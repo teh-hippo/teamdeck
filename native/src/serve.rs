@@ -68,6 +68,30 @@ impl Desktop {
     }
 }
 
+pub(crate) fn failure_context(target: Option<isize>, enabled: Option<bool>) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, IsIconic, IsWindow, GWL_STYLE, WS_DISABLED,
+    };
+
+    let desktop = Desktop::scan();
+    let others = desktop.teams.iter().filter(|&&h| Some(h) != target).count();
+    let window = target
+        .map(|h| HWND(h as *mut _))
+        .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+    let flag = |value| match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    format!(
+        "otherVisibleTeamsWindows={others} foreground={} minimised={} windowDisabled={} controlEnabled={}",
+        flag(window.map(|h| unsafe { GetForegroundWindow() == h })),
+        flag(window.map(|h| unsafe { IsIconic(h).as_bool() })),
+        flag(window.map(|h| unsafe { GetWindowLongW(h, GWL_STYLE) as u32 & WS_DISABLED.0 != 0 })),
+        flag(enabled),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Stage {
     name: &'static str,
@@ -517,6 +541,14 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_target_and_unreadable_control_are_not_reported_as_disabled() {
+        let context = failure_context(None, None);
+        assert!(context.ends_with(
+            "foreground=unknown minimised=unknown windowDisabled=unknown controlEnabled=unknown"
+        ));
+    }
 
     #[test]
     fn only_teams_windows_become_candidates_but_sharing_can_be_a_sibling() {

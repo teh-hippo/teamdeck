@@ -251,12 +251,17 @@ fn begin_set(
     }
 
     let action_started = Instant::now();
-    if !actuate(&element) {
+    if let Err((phase, code)) = crate::meeting::try_actuate(&element) {
+        let action_ms = action_started.elapsed().as_millis();
+        eprintln!(
+            "actuation-failed control={aid} phase={phase} code=0x{code:08X} {}",
+            crate::serve::failure_context(cache.hwnd, element.is_enabled().ok())
+        );
         cache.drop_elem(aid);
         return Invocation::Complete(Outcome {
             observed: Some(current),
             state_source: Some(initial.source),
-            action_ms: action_started.elapsed().as_millis(),
+            action_ms,
             ..Outcome::failed("actuation-failed")
         });
     }

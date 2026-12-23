@@ -236,7 +236,14 @@ fn find_first_id(automation: &UIAutomation, parent: &UIElement, aid: &str) -> Op
 
 /// Actuates a control via the fast, focus-free MSAA default action (`accDoDefaultAction`); no focus/foreground change and no Invoke fallback needed (verified live across every control exercised; leave/hangup shares the same path).
 pub(crate) fn actuate(el: &UIElement) -> bool {
-    matches!(el.get_pattern::<UILegacyIAccessiblePattern>(), Ok(p) if p.do_default_action().is_ok())
+    try_actuate(el).is_ok()
+}
+
+pub(crate) fn try_actuate(el: &UIElement) -> Result<(), (&'static str, i32)> {
+    el.get_pattern::<UILegacyIAccessiblePattern>()
+        .map_err(|e| ("pattern", e.code()))?
+        .do_default_action()
+        .map_err(|e| ("default-action", e.code()))
 }
 
 pub(crate) fn locate_control(
