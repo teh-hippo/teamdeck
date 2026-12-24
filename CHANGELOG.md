@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.65](https://github.com/teh-hippo/teamdeck/compare/v0.6.64...v0.6.65) (2026-12-24)
+
+
+### Bug Fixes
+
+* detect meeting controls through UIA events ([040060a](https://github.com/teh-hippo/teamdeck/commit/040060aace911c879804d26d3d8ba0340f86ba38))
+
 ## [0.6.64](https://github.com/teh-hippo/teamdeck/compare/v0.6.63...v0.6.64) (2026-12-22)
 
 
