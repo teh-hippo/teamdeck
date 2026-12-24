@@ -1,5 +1,7 @@
 use crate::command::{action_worker_loop, enqueue_command, parse_log_reading_cmd};
-use crate::handlers::{reconcile_name_handler, reconcile_window_handlers};
+use crate::handlers::{
+    reconcile_name_handler, reconcile_structure_handlers, reconcile_window_handlers,
+};
 use crate::labels::{
     control_signal, is_actuable, teams_webcam_in_use, CAMERA_LABELS, HAND_LABELS, MUTE_LABELS,
 };
@@ -119,6 +121,14 @@ pub(crate) fn build_snapshot(
     cache: &mut MeetingCache,
     presence: &PresenceState,
 ) -> Snapshot {
+    build_snapshot_with_windows(automation, cache, presence).0
+}
+
+fn build_snapshot_with_windows(
+    automation: &UIAutomation,
+    cache: &mut MeetingCache,
+    presence: &PresenceState,
+) -> (Snapshot, Vec<isize>) {
     let mut snap = Snapshot {
         schema: SCHEMA,
         ts: now_ms(),
@@ -139,6 +149,7 @@ pub(crate) fn build_snapshot(
 
     stage(Some("windows"));
     let Desktop { teams, sharing } = Desktop::scan();
+    let team_windows = teams.clone();
     snap.teams_running = !teams.is_empty();
     stage(Some("teams-elements"));
     let candidates: Vec<_> = teams
@@ -184,7 +195,7 @@ pub(crate) fn build_snapshot(
     }
 
     stage(None);
-    snap
+    (snap, team_windows)
 }
 
 /// Messages multiplexed by the service loop.
@@ -237,8 +248,10 @@ fn snapshot_loop(
 ) {
     let mut cache = MeetingCache::new();
     let mut name_reg = None;
+    let mut structure_regs = Vec::new();
     let mut window_reg = None;
     let mut retired_name_regs = Vec::new();
+    let mut retired_structure_regs = Vec::new();
     let mut retired_window_regs = Vec::new();
     let mut window_reg_attempts = 0;
     for (presence, refresh) in requests {
@@ -255,7 +268,23 @@ fn snapshot_loop(
         ) {
             eprintln!("teamdeck-helper: window event handlers failed after 3 attempts; relying on the tick");
         }
-        let snap = build_snapshot(automation, &mut cache, &presence);
+        let (snap, mut team_windows) =
+            build_snapshot_with_windows(automation, &mut cache, &presence);
+        if snap.in_meeting {
+            if let Some(hwnd) = cache.hwnd {
+                if !team_windows.contains(&hwnd) {
+                    team_windows.push(hwnd);
+                }
+            }
+        }
+        stage(Some("structure-handlers"));
+        reconcile_structure_handlers(
+            automation,
+            &mut structure_regs,
+            &mut retired_structure_regs,
+            &team_windows,
+            &tx,
+        );
         stage(Some("name-handler"));
         reconcile_name_handler(
             automation,

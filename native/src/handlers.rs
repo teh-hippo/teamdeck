@@ -2,10 +2,11 @@ use crate::meeting::top_cache_request;
 use crate::serve::Msg;
 use std::sync::mpsc::Sender;
 use uiautomation::events::{
-    CustomEventHandlerFn, CustomPropertyChangedEventHandlerFn, UIEventHandler, UIEventType,
-    UIPropertyChangedEventHandler,
+    CustomEventHandlerFn, CustomPropertyChangedEventHandlerFn,
+    CustomStructureChangedEventHandlerFn, UIEventHandler, UIEventType,
+    UIPropertyChangedEventHandler, UIStructureChangeEventHandler,
 };
-use uiautomation::types::{Handle, TreeScope, UIProperty};
+use uiautomation::types::{Handle, StructureChangeType, TreeScope, UIProperty};
 use uiautomation::{UIAutomation, UIElement};
 
 /// A live subtree PropertyChanged(Name) registration bound to one meeting window; removed by identity when the window changes.
@@ -16,6 +17,12 @@ pub(crate) struct NameReg {
 }
 
 pub(crate) type WindowReg = (UIEventHandler, UIEventHandler, UIElement);
+
+pub(crate) struct StructureReg {
+    handler: UIStructureChangeEventHandler,
+    window: UIElement,
+    hwnd: isize,
+}
 
 /// Whether `hwnd` still resolves to a live Teams meeting WebView (alive but possibly auto-hidden).
 fn window_alive(automation: &UIAutomation, hwnd: isize) -> bool {
@@ -105,6 +112,65 @@ pub(crate) fn reconcile_window_handlers(
     registration.is_none() && *attempts == 3
 }
 
+fn register_structure_handler(
+    automation: &UIAutomation,
+    hwnd: isize,
+    tx: Sender<Msg>,
+) -> Option<StructureReg> {
+    let window = automation.element_from_handle(Handle::from(hwnd)).ok()?;
+    let handler: UIStructureChangeEventHandler = (Box::new(
+        move |_: &UIElement, _: StructureChangeType, _: Option<&[i32]>| {
+            let _ = tx.send(Msg::Ping);
+            Ok(())
+        },
+    )
+        as Box<CustomStructureChangedEventHandlerFn>)
+        .into();
+    automation
+        .add_structure_changed_event_handler(&window, TreeScope::Subtree, None, &handler)
+        .ok()?;
+    Some(StructureReg {
+        handler,
+        window,
+        hwnd,
+    })
+}
+
+pub(crate) fn reconcile_structure_handlers(
+    automation: &UIAutomation,
+    registrations: &mut Vec<StructureReg>,
+    retired: &mut Vec<StructureReg>,
+    windows: &[isize],
+    tx: &Sender<Msg>,
+) {
+    let mut index = 0;
+    while index < registrations.len() {
+        if windows.contains(&registrations[index].hwnd) {
+            index += 1;
+            continue;
+        }
+        let registration = registrations.swap_remove(index);
+        let _ = automation
+            .remove_structure_changed_event_handler(&registration.window, &registration.handler);
+        retired.push(registration);
+        if retired.len() > 8 {
+            retired.remove(0);
+        }
+    }
+    for &hwnd in windows {
+        if registrations
+            .iter()
+            .any(|registration| registration.hwnd == hwnd)
+        {
+            continue;
+        }
+        if let Some(registration) = register_structure_handler(automation, hwnd, tx.clone()) {
+            registrations.push(registration);
+            let _ = tx.send(Msg::Ping);
+        }
+    }
+}
+
 /// Subtree state-change handler on the meeting window.
 fn register_name_handler(
     automation: &UIAutomation,
@@ -143,6 +209,7 @@ fn register_name_handler(
                 UIProperty::AriaProperties,
                 UIProperty::ToggleToggleState,
                 UIProperty::LegacyIAccessibleState,
+                UIProperty::IsEnabled,
             ],
         )
         .ok()?;
@@ -182,5 +249,8 @@ pub(crate) fn reconcile_name_handler(
     }
     if let Some(h) = desired {
         *name_reg = register_name_handler(automation, h, tx.clone());
+        if name_reg.is_some() {
+            let _ = tx.send(Msg::Ping);
+        }
     }
 }
