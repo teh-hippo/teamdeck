@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   audit:
-    uses: teh-hippo/common-repo-configs/.github/workflows/security-audit.yml@853d02a3047c40ff48c343c7e2abf824ce179278  # v3.5.25
+    uses: teh-hippo/common-repo-configs/.github/workflows/security-audit.yml@a7560a811d8da2a16989121a2bc418408394570f  # v3.5.26
     permissions:
       contents: read
       issues: write
