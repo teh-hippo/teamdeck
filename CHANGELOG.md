@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.70](https://github.com/teh-hippo/teamdeck/compare/v0.6.69...v0.6.70) (2026-12-26)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @elgato/streamdeck to v3.0.9 ([#419](https://github.com/teh-hippo/teamdeck/issues/419)) ([24ecab0](https://github.com/teh-hippo/teamdeck/commit/24ecab0f861f548c62ff6efb5c94987fa98f7139))
+
 ## [0.6.69](https://github.com/teh-hippo/teamdeck/compare/v0.6.68...v0.6.69) (2026-12-26)
 
 
