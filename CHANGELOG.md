@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.72](https://github.com/teh-hippo/teamdeck/compare/v0.6.71...v0.6.72) (2026-12-30)
+
+
+### Bug Fixes
+
+* **deps:** update teh-hippo/common-repo-configs action to v3.5.31 ([#423](https://github.com/teh-hippo/teamdeck/issues/423)) ([ee67aae](https://github.com/teh-hippo/teamdeck/commit/ee67aaef69ffc71f77fd0551626df3ec2a99e60e))
+
 ## [0.6.71](https://github.com/teh-hippo/teamdeck/compare/v0.6.70...v0.6.71) (2026-12-28)
 
 
